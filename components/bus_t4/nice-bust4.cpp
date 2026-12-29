@@ -2,7 +2,7 @@
 #include "esphome/core/log.h"
 #include "esphome/core/helpers.h"
 #include <algorithm>
-
+#include "esphome/core/alloc_helpers.h"
 namespace esphome {
 namespace bus_t4 {
 
