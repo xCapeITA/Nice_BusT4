@@ -34,6 +34,7 @@
 #include "esphome/core/automation.h"
 #include "esphome/components/cover/cover.h"
 #include "esphome/core/helpers.h"
+#include "esphome/core/preferences.h"
 #include <queue>
 #include <vector>
 #include <string>
@@ -57,6 +58,12 @@ static const uint8_t START_CODE = 0x55;
 
 static const float CLOSED_POSITION_THRESHOLD = 0.007f;  // Soglia percentuale sotto la quale il cancello è considerato chiuso
 static const uint32_t POSITION_UPDATE_INTERVAL = 500;   // Intervallo di aggiornamento della posizione in ms
+static const uint32_t STATUS_POLL_INTERVAL = 15000;     // Richiesta periodica dello stato in ms
+
+struct TravelTimes {
+  uint32_t open_ms;
+  uint32_t close_ms;
+};
 
 /* 
   Tipo di messaggio dei pacchetti (6° byte dei pacchetti CMD e INF)
@@ -239,9 +246,12 @@ enum position_hook_type : uint8_t {
 
 class NiceBusT4 : public Component, public Cover {
  public:
-    bool autocls_flag;   // Chiusura automatica - L1
-    bool photocls_flag;  // Chiudi dopo foto - L2
-    bool alwayscls_flag; // Chiudi sempre - L3
+    bool autocls_flag{false};   // Chiusura automatica - L1
+    bool photocls_flag{false};  // Chiudi dopo foto - L2
+    bool alwayscls_flag{false}; // Chiudi sempre - L3
+    bool autocls_known = false;   // diventa true dopo la prima lettura dalla centrale
+    bool photocls_known = false;
+    bool alwayscls_known = false;
     bool init_ok = false; 
     bool is_walky = false; 
     bool is_robus = false; 
@@ -252,7 +262,11 @@ class NiceBusT4 : public Component, public Cover {
     void dump_config() override; 
 
     void send_raw_cmd(const std::string &data);
-    void send_cmd(uint8_t data) { this->tx_buffer_.push(gen_control_cmd(data)); }  
+    void send_cmd(uint8_t data) {
+      if (data == OPEN || data == CLOSE) this->cmd_ms_ = millis();
+      this->tx_buffer_.push(gen_control_cmd(data));
+    }
+    void set_setting(uint8_t reg, bool on);  // interruttori L1, L2, L3
     void send_inf_cmd(const std::string &to_addr, const std::string &whose, const std::string &command, const std::string &type_command, const std::string &next_data, bool data_on, const std::string &data_command); 
     void set_mcu(const std::string &command, const std::string &data_command); 
     
@@ -272,7 +286,23 @@ class NiceBusT4 : public Component, public Cover {
     uint32_t last_update_{0};
     uint32_t last_uart_byte_{0};
 
-    CoverOperation last_published_op;  
+    CoverOperation last_published_op{COVER_OPERATION_IDLE};
+
+    void track_movement_(uint32_t now);
+    ESPPreferenceObject travel_pref_;
+    TravelTimes travel_{0, 0};
+    CoverOperation tracked_op_{COVER_OPERATION_IDLE};
+    CoverOperation learn_from_{COVER_OPERATION_IDLE};
+    uint32_t last_status_poll_{0};
+    uint32_t move_start_ms_{0};
+    uint32_t learn_ms_{0};
+    uint32_t learn_deadline_{0};
+    uint32_t cmd_ms_{0};
+    uint32_t last_encoder_ms_{0};
+    uint32_t last_estimate_ms_{0};
+    float move_start_pos_{0};
+    bool learnable_{false};
+    bool encoder_seen_{false};
     float last_published_pos{-1};
 
     void publish_state_if_changed(void);

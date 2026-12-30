@@ -3,10 +3,13 @@
 #include "esphome/core/helpers.h"
 #include <algorithm>
 #include "esphome/core/alloc_helpers.h"
+#include "esphome/core/preferences.h"
+
 namespace esphome {
 namespace bus_t4 {
 
 static const char *TAG = "bus_t4.cover";
+static const uint32_t PREF_TRAVEL = 0xB05714ED;  // chiave flash per i tempi di corsa
 
 // Estrae il payload di un pacchetto: dopo l'intestazione di 14 byte e prima del CRC finale.
 // Restituisce un vettore vuoto se il pacchetto è troppo corto, così non si legge fuori dai limiti.
@@ -26,6 +29,8 @@ CoverTraits NiceBusT4::get_traits() {
 
 void NiceBusT4::control(const CoverCall &call) {
   position_hook_type = IGNORE;
+  // Rimanda l'interrogazione periodica: una risposta "fermo" prima della partenza annullerebbe il target
+  last_status_poll_ = millis();
   if (call.get_stop()) {
     send_cmd(STOP);
   } else if (call.get_position().has_value()) {
@@ -57,6 +62,8 @@ void NiceBusT4::setup() {
     mark_failed();
     return;
   }
+  travel_pref_ = global_preferences->make_preference<TravelTimes>(PREF_TRAVEL, true);
+  if (!travel_pref_.load(&travel_)) travel_ = TravelTimes{0, 0};
 }
 
 void NiceBusT4::loop() {
@@ -93,6 +100,16 @@ void NiceBusT4::loop() {
     this->send_array_cmd(this->tx_buffer_.front());
     this->tx_buffer_.pop();
     this->ready_to_tx_ = false;
+  }
+
+  if (init_ok) {
+    // 1) Stato periodico: recupera pacchetti persi e manovre da telecomando
+    if (now - last_status_poll_ > STATUS_POLL_INTERVAL && tx_buffer_.empty()) {
+      last_status_poll_ = now;
+      tx_buffer_.push(gen_inf_cmd(FOR_CU, INF_STATUS, GET));
+    }
+    // 2) e 3) Finecorsa e tempi di corsa
+    track_movement_(now);
   }
 
   if (!is_robus && init_ok && (current_operation != COVER_OPERATION_IDLE)) {
@@ -239,6 +256,8 @@ void NiceBusT4::parse_status_packet(const std::vector<uint8_t> &data) {
                 this->current_operation = COVER_OPERATION_IDLE;
                 this->position = COVER_CLOSED;
                 break;
+              case STOPPED:
+              case PART_OPENED:
               case 0x01:
               case 0x00:
               case 0x0b:
@@ -259,11 +278,16 @@ void NiceBusT4::parse_status_packet(const std::vector<uint8_t> &data) {
         case AUTOCLS:
           if (data.size() > 14) {
             this->autocls_flag = data[14];
+            this->autocls_known = true;
             ESP_LOGCONFIG(TAG, "Chiusura automatica - L1: %s", autocls_flag ? "Si" : "No");
           }
           break;
-        case PH_CLS_ON:  if (data.size() > 14) this->photocls_flag = data[14]; break;
-        case ALW_CLS_ON: if (data.size() > 14) this->alwayscls_flag = data[14]; break;
+        case PH_CLS_ON:
+          if (data.size() > 14) { this->photocls_flag = data[14]; this->photocls_known = true; }
+          break;
+        case ALW_CLS_ON:
+          if (data.size() > 14) { this->alwayscls_flag = data[14]; this->alwayscls_known = true; }
+          break;
       }
     }
 
@@ -316,7 +340,7 @@ void NiceBusT4::parse_status_packet(const std::vector<uint8_t> &data) {
         }
         break;
       case WHO:
-        if (data[12] == 0x01) {
+        if (data.size() > 14 && data[12] == 0x01) {
           if (data[14] == 0x04) {
             this->addr_to[0] = data[4]; this->addr_to[1] = data[5]; this->init_ok = true;
           } else if (data[14] == 0x0A) {
@@ -518,8 +542,76 @@ void NiceBusT4::request_position(void) {
   else tx_buffer_.push(gen_inf_cmd(FOR_CU, CUR_POS, GET));
 }
 
+void NiceBusT4::set_setting(uint8_t reg, bool on) {
+  if (!init_ok) return;
+  std::vector<uint8_t> value = {static_cast<uint8_t>(on ? 1 : 0)};
+  tx_buffer_.push(gen_inf_cmd(FOR_CU, reg, SET, 0x00, value));
+}
+
+void NiceBusT4::track_movement_(uint32_t now) {
+  const CoverOperation op = current_operation;
+
+  if (op != tracked_op_) {
+    if (op == COVER_OPERATION_IDLE) {
+      // Fine manovra: chiede alla centrale lo stato dei finecorsa
+      tx_buffer_.push(gen_inf_cmd(FOR_CU, INF_IO, GET));
+      learn_from_ = tracked_op_;
+      learn_ms_ = now - move_start_ms_;
+      learn_deadline_ = now + 3000;
+    } else {
+      move_start_ms_ = now;
+      move_start_pos_ = position;
+      // Si impara solo da manovre complete avviate da noi, di cui si conosce l'istante di partenza
+      learnable_ = (now - cmd_ms_ < 3000) &&
+                   position == (op == COVER_OPERATION_OPENING ? COVER_CLOSED : COVER_OPEN);
+      learn_from_ = COVER_OPERATION_IDLE;
+    }
+    tracked_op_ = op;
+  }
+
+  // Salva il tempo quando viene confermato il finecorsa opposto
+  if (learn_from_ != COVER_OPERATION_IDLE) {
+    const bool opening = learn_from_ == COVER_OPERATION_OPENING;
+    if (learnable_ && position == (opening ? COVER_OPEN : COVER_CLOSED) && learn_ms_ > 5000 && learn_ms_ < 120000) {
+      uint32_t &stored = opening ? travel_.open_ms : travel_.close_ms;
+      if (stored == 0 || learn_ms_ > stored + stored / 10 || learn_ms_ < stored - stored / 10) {
+        stored = learn_ms_;
+        travel_pref_.save(&travel_);
+        ESP_LOGI(TAG, "Tempo di %s appreso: %u ms", opening ? "apertura" : "chiusura", (unsigned) learn_ms_);
+      }
+      learn_from_ = COVER_OPERATION_IDLE;
+    } else if ((int32_t) (now - learn_deadline_) > 0) {
+      learn_from_ = COVER_OPERATION_IDLE;
+    }
+  }
+
+  // Stima a tempo, solo se l'encoder non risponde da 2 secondi
+  if (op == COVER_OPERATION_IDLE) return;
+  const bool opening = op == COVER_OPERATION_OPENING;
+  const uint32_t duration = opening ? travel_.open_ms : travel_.close_ms;
+  const bool encoder_alive = encoder_seen_ && (now - last_encoder_ms_ < 2000);
+  if (duration == 0 || encoder_alive || now - move_start_ms_ < 2000 || now - last_estimate_ms_ < 1000) return;
+  last_estimate_ms_ = now;
+
+  float delta = static_cast<float>(now - move_start_ms_) / duration;
+  float estimate = move_start_pos_ + (opening ? delta : -delta);
+  position = std::max(0.01f, std::min(0.99f, estimate));  // 0 e 1 solo dai finecorsa
+  publish_state_if_changed();
+
+  if (position_hook_type != IGNORE && _pos_opn != _pos_cls) {
+    float target = (position_hook_value - _pos_cls) * 1.0f / (_pos_opn - _pos_cls);
+    if ((position_hook_type == STOP_UP && estimate >= target) ||
+        (position_hook_type == STOP_DOWN && estimate <= target)) {
+      send_cmd(STOP);
+      position_hook_type = IGNORE;
+    }
+  }
+}
+
 void NiceBusT4::update_position(uint16_t newpos) {
   last_position_time = millis();
+  last_encoder_ms_ = last_position_time;
+  encoder_seen_ = true;
   _pos_usl = newpos;
   if ((_pos_opn - _pos_cls) != 0) {
     position = (_pos_usl - _pos_cls) * 1.0f / (_pos_opn - _pos_cls);
